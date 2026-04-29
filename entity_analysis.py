@@ -26,7 +26,7 @@ def load_corpus(filepath="data/climate_articles.csv"):
         DataFrame with columns: id, text, source, language, category.
     """
     # TODO: Load the CSV and return the DataFrame unchanged
-    pass
+    return pd.read_csv(filepath)
 
 
 def preprocess_corpus(df):
@@ -52,7 +52,27 @@ def preprocess_corpus(df):
     # TODO: Copy df, apply unicodedata.normalize('NFC', t) to each
     #       text, branch on language for English vs. Arabic handling,
     #       write results into a new `processed_text` column
-    pass
+    processed = df.copy()
+
+    def normalize_text(value):
+        if pd.isna(value):
+            return ""
+        return unicodedata.normalize("NFC", str(value))
+
+    def process_row(text, language):
+        normalized = normalize_text(text)
+        if language == "ar":
+            return normalized
+        if language == "en":
+            return normalized
+        return normalized
+
+    processed["processed_text"] = [
+        process_row(text, language)
+        for text, language in zip(processed["text"], processed["language"])
+    ]
+
+    return processed
 
 
 def run_ner_pipeline(df, nlp):
@@ -68,7 +88,33 @@ def run_ner_pipeline(df, nlp):
     """
     # TODO: Filter df to language == 'en', process each text with nlp,
     #       collect entities into rows, return as a DataFrame
-    pass
+    english_df = df[df["language"] == "en"].copy()
+    records = []
+
+    if english_df.empty:
+        return pd.DataFrame(
+            columns=["text_id", "entity_text", "entity_label", "start_char", "end_char"]
+        )
+
+    texts = english_df["processed_text"].fillna("").astype(str).tolist()
+    text_ids = english_df["id"].tolist()
+
+    for text_id, doc in zip(text_ids, nlp.pipe(texts)):
+        for ent in doc.ents:
+            records.append(
+                {
+                    "text_id": text_id,
+                    "entity_text": ent.text,
+                    "entity_label": ent.label_,
+                    "start_char": ent.start_char,
+                    "end_char": ent.end_char,
+                }
+            )
+
+    return pd.DataFrame(
+        records,
+        columns=["text_id", "entity_text", "entity_label", "start_char", "end_char"],
+    )
 
 
 def aggregate_entity_stats(entity_df, articles_df):
@@ -98,7 +144,69 @@ def aggregate_entity_stats(entity_df, articles_df):
     # TODO: Count entity frequencies (top 20), compute label totals,
     #       build co-occurrence pairs, and join on articles_df.id to
     #       compute per-category entity-label counts
-    pass
+    if entity_df.empty:
+        return {
+            "top_entities": pd.DataFrame(columns=["entity_text", "entity_label", "count"]),
+            "label_counts": {},
+            "co_occurrence": pd.DataFrame(columns=["entity_a", "entity_b", "co_count"]),
+            "per_category": pd.DataFrame(columns=["category", "entity_label", "count"]),
+        }
+
+    top_entities = (
+        entity_df.groupby(["entity_text", "entity_label"])
+        .size()
+        .reset_index(name="count")
+        .sort_values(["count", "entity_text"], ascending=[False, True])
+        .head(20)
+        .reset_index(drop=True)
+    )
+
+    label_counts = entity_df["entity_label"].value_counts().to_dict()
+
+    pair_counts = {}
+    for _, group in entity_df.groupby("text_id"):
+        unique_entities = sorted(set(group["entity_text"].dropna().astype(str)))
+        for i in range(len(unique_entities)):
+            for j in range(i + 1, len(unique_entities)):
+                pair = (unique_entities[i], unique_entities[j])
+                pair_counts[pair] = pair_counts.get(pair, 0) + 1
+
+    co_occurrence = pd.DataFrame(
+        [
+            {"entity_a": entity_a, "entity_b": entity_b, "co_count": co_count}
+            for (entity_a, entity_b), co_count in pair_counts.items()
+        ],
+        columns=["entity_a", "entity_b", "co_count"],
+    )
+    if not co_occurrence.empty:
+        co_occurrence = (
+            co_occurrence.sort_values(
+                ["co_count", "entity_a", "entity_b"], ascending=[False, True, True]
+            )
+            .head(50)
+            .reset_index(drop=True)
+        )
+
+    entity_with_category = entity_df.merge(
+        articles_df[["id", "category"]],
+        left_on="text_id",
+        right_on="id",
+        how="left",
+    )
+    per_category = (
+        entity_with_category.groupby(["category", "entity_label"])
+        .size()
+        .reset_index(name="count")
+        .sort_values(["category", "count", "entity_label"], ascending=[True, False, True])
+        .reset_index(drop=True)
+    )
+
+    return {
+        "top_entities": top_entities,
+        "label_counts": label_counts,
+        "co_occurrence": co_occurrence,
+        "per_category": per_category,
+    }
 
 
 def visualize_entity_distribution(stats, output_path="entity_distribution.png"):
@@ -111,7 +219,32 @@ def visualize_entity_distribution(stats, output_path="entity_distribution.png"):
     """
     # TODO: Create a horizontal bar chart of top entities, colored or
     #       grouped by entity type, save to output_path
-    pass
+    top_entities = stats.get("top_entities", pd.DataFrame()).copy()
+
+    plt.figure(figsize=(12, 8))
+
+    if top_entities.empty:
+        plt.title("Top Entities")
+        plt.xlabel("Count")
+        plt.ylabel("Entity")
+        plt.tight_layout()
+        plt.savefig(output_path)
+        plt.close()
+        return
+
+    top_entities = top_entities.sort_values("count", ascending=True)
+    labels = top_entities["entity_label"].dropna().unique()
+    palette = plt.cm.tab20(np.linspace(0, 1, max(len(labels), 1)))
+    color_map = {label: palette[idx] for idx, label in enumerate(labels)}
+    colors = [color_map.get(label, palette[0]) for label in top_entities["entity_label"]]
+
+    plt.barh(top_entities["entity_text"], top_entities["count"], color=colors)
+    plt.title("Top 20 Entities by Frequency")
+    plt.xlabel("Count")
+    plt.ylabel("Entity")
+    plt.tight_layout()
+    plt.savefig(output_path)
+    plt.close()
 
 
 def generate_report(stats, co_occurrence):
@@ -127,7 +260,51 @@ def generate_report(stats, co_occurrence):
         pairs, and a brief summary.
     """
     # TODO: Build a formatted report string from the statistics
-    pass
+    label_counts = stats.get("label_counts", {})
+    top_entities = stats.get("top_entities", pd.DataFrame()).head(5)
+    if co_occurrence is None:
+        co_occurrence = pd.DataFrame(columns=["entity_a", "entity_b", "co_count"])
+
+    report_lines = ["Entity Analysis Report", ""]
+    report_lines.append("Entity counts by type:")
+    if label_counts:
+        for label, count in sorted(label_counts.items(), key=lambda item: (-item[1], item[0])):
+            report_lines.append(f"- {label}: {count}")
+    else:
+        report_lines.append("- No entities found")
+
+    report_lines.append("")
+    report_lines.append("Top 5 entities:")
+    if not top_entities.empty:
+        for _, row in top_entities.iterrows():
+            report_lines.append(
+                f"- {row['entity_text']} ({row['entity_label']}): {int(row['count'])}"
+            )
+    else:
+        report_lines.append("- No frequent entities available")
+
+    report_lines.append("")
+    report_lines.append("Top 3 co-occurring pairs:")
+    top_pairs = co_occurrence.head(3)
+    if not top_pairs.empty:
+        for _, row in top_pairs.iterrows():
+            report_lines.append(
+                f"- {row['entity_a']} + {row['entity_b']}: {int(row['co_count'])}"
+            )
+    else:
+        report_lines.append("- No co-occurring pairs available")
+
+    total_mentions = int(sum(label_counts.values()))
+    unique_entities = int(stats.get("top_entities", pd.DataFrame()).shape[0])
+    report_lines.append("")
+    report_lines.append(
+        "Summary: "
+        f"The corpus contains {total_mentions} entity mentions across "
+        f"{unique_entities} top-ranked entity entries, with the strongest signal "
+        "coming from the most frequent entity types and repeated cross-article mentions."
+    )
+
+    return "\n".join(report_lines)
 
 
 if __name__ == "__main__":
